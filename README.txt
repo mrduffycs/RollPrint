@@ -52,7 +52,7 @@ One-off setup:
 1. Create a GitHub repository (e.g. "RollPrint") and upload this folder,
    including the hidden .github folder.
 2. In RollPrint: Settings > Updates..., type owner/name (e.g.
-   yourname/RollPrint). This copy is already set to craigjduffy/Rollprint
+   yourname/RollPrint). This copy is already set to mrduffycs/RollPrint
    (UPDATE_REPO near the top of RollPrint.py).
 Publishing a new version:
 1. Change APP_VERSION in RollPrint.py (e.g. "1.0.1") and the numbers in

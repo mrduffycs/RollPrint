@@ -33,9 +33,9 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 JOB_EXT = ".rollprint"
-UPDATE_REPO = "craigjduffy/Rollprint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
+UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
 
 
@@ -992,7 +992,6 @@ def print_windows(doc, printer, s, length_mm, progress=None):
     import win32con
     import win32gui
     import win32print
-    import win32ui
     from PIL import ImageWin
 
     page_w = doc[0].rect.width / 72 * MM_PER_IN
@@ -1027,12 +1026,12 @@ def print_windows(doc, printer, s, length_mm, progress=None):
         win32print.ClosePrinter(h)
 
     hdc = win32gui.CreateDC("WINSPOOL", printer, dm)
-    dc = win32ui.CreateDCFromHandle(hdc)
+    caps = win32print.GetDeviceCaps
     started = False
     try:
-        dpix, dpiy = dc.GetDeviceCaps(88), dc.GetDeviceCaps(90)           # LOGPIXELSX/Y
-        phys_h = dc.GetDeviceCaps(111)                                    # PHYSICALHEIGHT
-        offx, offy = dc.GetDeviceCaps(112), dc.GetDeviceCaps(113)         # PHYSICALOFFSETX/Y
+        dpix, dpiy = caps(hdc, 88), caps(hdc, 90)                         # LOGPIXELSX/Y
+        phys_h = caps(hdc, 111)                                           # PHYSICALHEIGHT
+        offx, offy = caps(hdc, 112), caps(hdc, 113)                       # PHYSICALOFFSETX/Y
         want_h = page_h / MM_PER_IN * dpiy
         if phys_h < want_h * 0.98:
             raise RuntimeError(
@@ -1041,14 +1040,16 @@ def print_windows(doc, printer, s, length_mm, progress=None):
                 "or check the driver's paper size settings.")
         zoom = s.print_dpi / 72.0
         cs = fitz.csGRAY if s.color_mode != "color" else fitz.csRGB
-        band = 100.0  # mm rendered at a time, keeps memory low on long rolls
+        # render in strips of at most ~12 million pixels, so even Best quality on a 36" roll stays light on memory
+        px_mm = s.print_dpi / MM_PER_IN
+        band = max(5.0, min(100.0, 12e6 / max(1.0, page_w * px_mm * px_mm)))
         total = len(doc) * page_h
         done = 0.0
-        dc.StartDoc(f"{APP_NAME} job")
+        win32print.StartDoc(hdc, (f"{APP_NAME} job", None, None, 0))
         started = True
         for page in doc:
             dl = page.get_displaylist()          # parse the page once, render many bands
-            dc.StartPage()
+            win32print.StartPage(hdc)
             y = 0.0
             while y < page_h - 1e-6:
                 y1 = min(page_h, y + band)
@@ -1061,21 +1062,21 @@ def print_windows(doc, printer, s, length_mm, progress=None):
                        int(round(y / MM_PER_IN * dpiy)) - offy,
                        int(round(page_w / MM_PER_IN * dpix)) - offx,
                        int(round(y1 / MM_PER_IN * dpiy)) - offy)
-                ImageWin.Dib(img).draw(dc.GetHandleOutput(), dst)
+                ImageWin.Dib(img).draw(int(hdc), dst)
                 done += y1 - y
                 y = y1
                 if progress:
                     progress(done / total)
-            dc.EndPage()
-        dc.EndDoc()
+            win32print.EndPage(hdc)
+        win32print.EndDoc(hdc)
         started = False
     finally:
         if started:
             try:
-                dc.AbortDoc()
+                win32print.AbortDoc(hdc)
             except Exception:
                 pass
-        dc.DeleteDC()
+        win32gui.DeleteDC(hdc)
 
 
 # --------------------------------------------------------------------------
@@ -1254,7 +1255,7 @@ def start_swap(new_exe, exe):
                 f'set "NEW={new_exe}"\r\nset "EXE={exe}"\r\n'
                 "for /l %%i in (1,1,60) do (\r\n"
                 '  move /y "%NEW%" "%EXE%" >nul 2>nul && goto done\r\n'
-                "  timeout /t 1 /nobreak >nul\r\n)\r\n"
+                "  ping -n 2 127.0.0.1 >nul\r\n)\r\n"
                 "echo RollPrint could not be updated - the old version is still in place.\r\npause\r\nexit /b 1\r\n"
                 ':done\r\nstart "" "%EXE%"\r\n')
     subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000 | 0x00000200, close_fds=True)
@@ -1559,6 +1560,8 @@ def run_gui(initial_files=()):
             self.win = self.create_window(pad, pad, window=self.inner, anchor="nw", width=width - 2 * pad)
             self.inner.bind("<Configure>", self._sync, add="+")
             self.bind("<Configure>", lambda e: self.redraw(), add="+")
+            for w in (self, self.inner):
+                w.bind("<Button-1>", lambda e: app.focus_set(), add="+")
             app.redrawers.append(self.redraw)
 
         def _sync(self, _e=None):
@@ -1612,6 +1615,7 @@ def run_gui(initial_files=()):
             self._set_hover(self._index(e.x) if self.enabled else None)
 
         def _click(self, e):
+            self.app.focus_set()
             if not self.enabled:
                 return
             v = self.options[self._index(e.x)][0]
@@ -1681,6 +1685,7 @@ def run_gui(initial_files=()):
                 self.redraw()
 
         def _click(self, e):
+            self.app.focus_set()               # leave any text box, so Delete / Ctrl+Z act on the files
             hit = self.find_withtag("current")
             self._press, self._dragging = None, False
             if hit and set(self.gettags(hit[0])) & {"minus", "plus", "rm"}:
@@ -1823,6 +1828,11 @@ def run_gui(initial_files=()):
             self.title(f"RollPrint {APP_VERSION}")
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
             self.geometry(f"{min(U(1320), sw - 40)}x{min(U(880), sh - 90)}+20+10")
+            g = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", str(load_state().get("geometry", "")))
+            if g:
+                gw, gh, gx, gy = map(int, g.groups())
+                if 400 <= gw <= sw and 300 <= gh <= sh and -20 <= gx <= sw - 200 and -20 <= gy <= sh - 200:
+                    self.geometry(f"{gw}x{gh}+{gx}+{gy}")      # where it was last time
             self.minsize(min(U(1000), sw - 40), min(U(560), sh - 90))
             self.report_callback_exception = self._on_error
             self.protocol("WM_DELETE_WINDOW", self._close)
@@ -1888,6 +1898,11 @@ def run_gui(initial_files=()):
                 return
             if not self._ok_to_discard():
                 return
+            try:
+                if self.state() == "normal":
+                    save_state(geometry=self.geometry())
+            except tk.TclError:
+                pass
             self.destroy()
 
         def _dirty(self):
@@ -2007,10 +2022,11 @@ def run_gui(initial_files=()):
             self.tip(self.theme_btn, "Switch between light and dark colours")
 
             # left column (scrolls on short screens)
-            lwrap = self.theme_widget(tk.Frame(root), bg="win")
+            lwrap = self.lwrap = self.theme_widget(tk.Frame(root), bg="win")
             lwrap.grid(row=1, column=0, sticky="nsw", padx=(0, 16))
             lwrap.rowconfigure(0, weight=1)
-            self.lcan = lcan = self.theme_widget(tk.Canvas(lwrap, highlightthickness=0, bd=0, width=LEFT_W() + U(6)), bg="win")
+            self.lcan = lcan = self.theme_widget(tk.Canvas(lwrap, highlightthickness=0, bd=0, width=LEFT_W() + U(6),
+                                                           yscrollincrement=U(20)), bg="win")
             self.lsb = lsb = ttk.Scrollbar(lwrap, orient="vertical", command=lcan.yview)
             lcan.configure(yscrollcommand=lsb.set)
             lcan.grid(row=0, column=0, sticky="ns")
@@ -2239,12 +2255,13 @@ def run_gui(initial_files=()):
                                                bg="win", fg="warn")
             self.warn_full.grid(row=1, column=0, sticky="ew", pady=(4, 6))
 
-            stage = self.theme_widget(tk.Frame(right, highlightthickness=1, bd=0), bg="stage",
+            stage = self.stage = self.theme_widget(tk.Frame(right, highlightthickness=1, bd=0), bg="stage",
                                       highlightbackground="line")
             stage.grid(row=2, column=0, sticky="nsew")
             stage.rowconfigure(0, weight=1)
             stage.columnconfigure(0, weight=1)
-            self.canvas = self.theme_widget(tk.Canvas(stage, highlightthickness=0, bd=0), bg="stage")
+            self.canvas = self.theme_widget(tk.Canvas(stage, highlightthickness=0, bd=0, yscrollincrement=U(20),
+                                                      xscrollincrement=U(20)), bg="stage")
             self.canvas.grid(row=0, column=0, sticky="nsew")
             self.vs = ttk.Scrollbar(stage, orient="vertical", command=self.canvas.yview)
             self.hs = ttk.Scrollbar(stage, orient="horizontal", command=self.canvas.xview)
@@ -2281,38 +2298,64 @@ def run_gui(initial_files=()):
 
         # ---------------- tooltips ----------------
         def tip(self, widget, text):
-            state = {"after": None, "win": None}
+            state = {"after": None}
 
             def show():
                 state["after"] = None
-                if state["win"] or not widget.winfo_exists():
-                    return
-                x = widget.winfo_pointerx() + 14
-                y = widget.winfo_pointery() + 18
-                tw = state["win"] = tk.Toplevel(widget)
-                tw.wm_overrideredirect(True)
-                try:
-                    tw.attributes("-topmost", True)
-                except tk.TclError:
-                    pass
-                tk.Label(tw, text=self.tip_text.get(widget, text), bg=self.P["tip_bg"], fg=self.P["tip_fg"], relief="solid", bd=1,
-                         font=(self.fam, 9), wraplength=320, justify="left", padx=8, pady=5).pack()
-                tw.geometry(f"+{x}+{y}")
+                self._show_tip(widget, self.tip_text.get(widget, text))
 
             def enter(_e):
-                if state["after"] is None and state["win"] is None:
+                if state["after"] is None:
                     state["after"] = widget.after(550, show)
 
             def leave(_e):
                 if state["after"]:
-                    widget.after_cancel(state["after"])
+                    try:
+                        widget.after_cancel(state["after"])
+                    except tk.TclError:
+                        pass
                     state["after"] = None
-                if state["win"]:
-                    state["win"].destroy()
-                    state["win"] = None
+                self._hide_tip()
             widget.bind("<Enter>", enter, add="+")
             widget.bind("<Leave>", leave, add="+")
             widget.bind("<ButtonPress>", leave, add="+")
+
+        def _show_tip(self, widget, text):
+            """Show a tooltip as a label inside the same window. (A separate tooltip window takes the
+            focus away on Windows, and then the mouse wheel and touchpad stop scrolling.)"""
+            try:
+                if not widget.winfo_exists():
+                    return
+                top = widget.winfo_toplevel()
+                px, py = top.winfo_pointerxy()
+                if top.winfo_containing(px, py) is None:
+                    return
+            except (tk.TclError, KeyError):
+                return
+            self._hide_tip()
+            lbl = tk.Label(top, text=text, bg=self.P["tip_bg"], fg=self.P["tip_fg"], relief="solid", bd=1,
+                           font=(self.fam, 9), wraplength=U(320), justify="left", padx=U(8), pady=U(5))
+            lbl.update_idletasks()
+            w, h = lbl.winfo_reqwidth(), lbl.winfo_reqheight()
+            x = px - top.winfo_rootx() + U(14)
+            y = py - top.winfo_rooty() + U(18)
+            tw, th = top.winfo_width(), top.winfo_height()
+            if x + w > tw - 4:
+                x = max(4, tw - w - 4)
+            if y + h > th - 4:                      # no room below the pointer: show it above
+                y = max(4, py - top.winfo_rooty() - h - U(12))
+            lbl.place(x=x, y=y)
+            lbl.lift()
+            self._tip_lbl = lbl
+
+        def _hide_tip(self):
+            lbl = getattr(self, "_tip_lbl", None)
+            self._tip_lbl = None
+            if lbl is not None:
+                try:
+                    lbl.destroy()
+                except tk.TclError:
+                    pass
 
         def _auto_tips(self, root):
             stack = [root]
@@ -2415,8 +2458,14 @@ def run_gui(initial_files=()):
             self.ctx.add_command(label="Remove", command=lambda: self.remove_items(list(self.sel)))
 
         def _typing(self):
-            w = self.focus_get()
-            return isinstance(w, (tk.Entry, ttk.Entry, ttk.Combobox, ttk.Spinbox, tk.Text))
+            """True while the cursor is in a box you can type in (so shortcuts like Delete leave it alone)."""
+            try:
+                w = self.focus_get()
+            except (tk.TclError, KeyError):
+                return False
+            if isinstance(w, ttk.Combobox):
+                return str(w.cget("state")) != "readonly"
+            return isinstance(w, (tk.Entry, ttk.Entry, ttk.Spinbox, tk.Text))
 
         def _shortcuts(self):
             def guard(fn):
@@ -2436,25 +2485,59 @@ def run_gui(initial_files=()):
             self.bind_all("<Control-a>", lambda e: None if self._typing() else (self.select_all(), "break")[1])
             self.bind_all("<Delete>", lambda e: None if self._typing() or self._busy
                           else self.remove_items(list(self.sel)))
+            for cls in ("TCombobox", "TSpinbox"):
+                for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    self.bind_class(cls, ev, lambda e: None)
             self.bind_all("<MouseWheel>", self._wheel, add="+")
+            self.bind_all("<Shift-MouseWheel>", lambda e: self._wheel(e, horizontal=True), add="+")
+            self.bind_all("<Shift-Button-4>", lambda e: self._wheel(e, horizontal=True), add="+")
+            self.bind_all("<Shift-Button-5>", lambda e: self._wheel(e, horizontal=True), add="+")
             self.bind_all("<Button-4>", self._wheel, add="+")
             self.bind_all("<Button-5>", self._wheel, add="+")
 
-        def _wheel(self, e):
-            w = self.winfo_containing(e.x_root, e.y_root)
-            step = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
+        def _scroll_target(self, w):
+            """Which scrollable area is under the pointer: 'preview', 'left' or None."""
             while w is not None:
-                if w is self.canvas:
-                    if e.state & 0x4:
-                        self.set_zoom(self.zoom * (1.15 if step < 0 else 1 / 1.15))
-                    else:
-                        self.canvas.yview_scroll(step * 2, "units")
-                    return
-                if w is self.lcan:
-                    if self.lsb.winfo_ismapped():
-                        self.lcan.yview_scroll(step * 2, "units")
-                    return
+                if w in (self.canvas, self.vs, self.hs, self.stage):
+                    return "preview"
+                if w in (self.lcan, self.lsb, self.lwrap):
+                    return "left"
                 w = getattr(w, "master", None)
+            return None
+
+        def _wheel(self, e, horizontal=False):
+            # Work out what's under the pointer ourselves: on Windows the wheel event goes to whichever
+            # widget has the keyboard focus, not the one under the pointer.
+            self._hide_tip()
+            try:
+                px, py = self.winfo_pointerxy()
+                target = self._scroll_target(self.winfo_containing(px, py))
+            except (tk.TclError, KeyError):
+                return
+            if target is None:
+                return
+            num = getattr(e, "num", 0)
+            if num in (4, 5):                                   # Linux
+                amount = -1.0 if num == 4 else 1.0
+            else:
+                d = getattr(e, "delta", 0) or 0
+                amount = -float(d) if sys.platform == "darwin" else -d / 120.0
+            # one mouse notch = 3 steps; touchpads send many small parts that add up smoothly
+            self._wheel_acc = getattr(self, "_wheel_acc", 0.0) + amount * 3
+            steps = int(self._wheel_acc)
+            if steps == 0:
+                return "break"
+            self._wheel_acc -= steps
+            if target == "preview":
+                if horizontal:
+                    self.canvas.xview_scroll(steps, "units")
+                elif e.state & 0x4:
+                    self.set_zoom(self.zoom * (1.15 if steps < 0 else 1 / 1.15))
+                else:
+                    self.canvas.yview_scroll(steps, "units")
+            elif target == "left" and not horizontal and self.lsb.winfo_ismapped():
+                self.lcan.yview_scroll(steps, "units")
+            return "break"
 
         # ---------------- printers ----------------
         def refresh_printers(self):
@@ -2538,13 +2621,21 @@ def run_gui(initial_files=()):
         # ---------------- files ----------------
         def add_files(self):
             paths = filedialog.askopenfilenames(
-                parent=self, title="Choose files to print",
+                parent=self, initialdir=self._dir(), title="Choose files to print",
                 filetypes=[("PDFs and pictures", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.gif *.webp"),
                            ("All files", "*.*")])
             if paths:
                 self.add_paths(paths)
                 self.refresh_files()
                 self.schedule()
+
+        def _dir(self):
+            d = load_state().get("last_dir")
+            return d if isinstance(d, str) and os.path.isdir(d) else os.path.expanduser("~")
+
+        def _remember_dir(self, path):
+            if path:
+                save_state(last_dir=os.path.dirname(os.path.abspath(path)))
 
         def add_paths(self, paths):
             problems = []
@@ -2564,6 +2655,7 @@ def run_gui(initial_files=()):
                 self.config(cursor="")
             self.items.extend(added)
             if added:
+                self._remember_dir(added[0].path)
                 self.select_only(added[:1] if len(added) == 1 else added)
             if problems:
                 messagebox.showwarning("RollPrint", "Some files couldn't be added:\n\n" + "\n".join(problems[:10]))
@@ -3008,6 +3100,7 @@ def run_gui(initial_files=()):
                                    command=lambda: webbrowser.open(HP_DRIVER_URL))
                     txt.window_create("end", window=b)
                 txt.configure(state="disabled")
+                txt.bind("<Enter>", lambda e, t=txt: t.focus_set())     # so the wheel scrolls it
                 nb.add(fr, text=title)
             if topic in keys:
                 nb.select(keys.index(topic))
@@ -3243,11 +3336,12 @@ def run_gui(initial_files=()):
             pages = page_count(self.placements) if s.sheet else 1
             gap = U(26)
             total_mm = self.length * pages
-            z_w = (cw - 2 * pad) / W
+            label_room = U(56) if s.sheet else 0          # space for the "sheet 1" labels
+            z_w = (cw - 2 * pad - label_room) / W
             z_h = (ch - 2 * pad - U(30) - gap * (pages - 1)) / max(total_mm, 1)
             z = max(min(z_w, z_h), z_w * (0.25 if s.sheet else 0.5)) * self.zoom
             rw, rl = W * z, self.length * z
-            ox = max(pad, (cw - rw) / 2)
+            ox = max(pad, (cw - rw - label_room) / 2)
             oy = pad
             step = rl + gap
             self.preview_geom = (ox, oy, z, step)
@@ -3295,7 +3389,7 @@ def run_gui(initial_files=()):
             if not s.sheet:
                 c.create_text(ox + rw / 2, bottom + 18, text=f"\u2195 {self.length:.0f} mm",
                               fill=P["muted"], font=(self.fam, 9))
-            total_w, total_h = max(cw, ox + rw + pad + U(50)), bottom + U(40)
+            total_w, total_h = max(cw, ox + rw + pad + label_room), bottom + U(40)
             c.configure(scrollregion=(0, 0, total_w, total_h))
             (self.vs.grid if total_h > ch + 1 else self.vs.grid_remove)(**({"row": 0, "column": 1, "sticky": "ns"}
                                                                           if total_h > ch + 1 else {}))
@@ -3333,6 +3427,7 @@ def run_gui(initial_files=()):
             c.tag_raise(t, r)
 
         def _preview_click(self, i, e):
+            self.focus_set()
             if i < len(self.placements):
                 self.select_click(self.placements[i].item, ctrl=bool(e.state & 0x4), shift=bool(e.state & 0x1))
 
@@ -3400,7 +3495,7 @@ def run_gui(initial_files=()):
             if not self._ok_to_discard():
                 return
             if path is None:
-                path = filedialog.askopenfilename(parent=self, title="Open a RollPrint job",
+                path = filedialog.askopenfilename(parent=self, initialdir=self._dir(), title="Open a RollPrint job",
                                                   filetypes=[("RollPrint jobs", "*" + JOB_EXT), ("All files", "*.*")])
             if not path:
                 return
@@ -3435,7 +3530,7 @@ def run_gui(initial_files=()):
                 return False
             path = self.job_path
             if save_as or not path:
-                path = filedialog.asksaveasfilename(parent=self, defaultextension=JOB_EXT,
+                path = filedialog.asksaveasfilename(parent=self, initialdir=self._dir(), defaultextension=JOB_EXT,
                                                     filetypes=[("RollPrint jobs", "*" + JOB_EXT)],
                                                     initialfile=os.path.basename(path or "poster job" + JOB_EXT))
                 if not path:
@@ -3499,7 +3594,7 @@ def run_gui(initial_files=()):
             doc, h = test_strip_doc(s)
             printer = self.printer_var.get()
             if sys.platform != "win32" or not printer:
-                path = filedialog.asksaveasfilename(parent=self, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+                path = filedialog.asksaveasfilename(parent=self, initialdir=self._dir(), defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
                                                     initialfile="test strip.pdf")
                 if path:
                     doc.save(path)
@@ -3520,12 +3615,12 @@ def run_gui(initial_files=()):
                 self.set_status("✔ Test strip sent. Measure the box: 100 × 30 mm.", "ok")
             except Exception as e:
                 log_error(traceback.format_exc())
+                self._end_progress(w)
                 messagebox.showerror("RollPrint", f"The test strip didn't print.\n\n{e}")
             finally:
                 doc.close()
                 self._busy = False
-                w.grab_release()
-                w.destroy()
+                self._end_progress(w)
 
         # ---------------- print history ----------------
         def open_history(self):
@@ -3550,6 +3645,7 @@ def run_gui(initial_files=()):
             bf = ttk.Frame(f)
             bf.pack(side="bottom", fill="x", pady=(10, 0))
             tv.pack(fill="both", expand=True)
+            tv.bind("<Enter>", lambda e: tv.focus_set())
 
             def open_csv():
                 if os.path.isfile(log_path()):
@@ -3712,9 +3808,9 @@ def run_gui(initial_files=()):
                 start_swap(new, exe)
             except Exception as e:
                 log_error(traceback.format_exc())
+                self._end_progress(w)
                 self._busy = False
-                w.grab_release()
-                w.destroy()
+                self._end_progress(w)
                 messagebox.showerror("Updates", f"The update didn't work, so nothing was changed.\n\n{e}")
                 return
             self._busy = False
@@ -3763,11 +3859,20 @@ def run_gui(initial_files=()):
                 w.update()
             return w, step
 
+        def _end_progress(self, w):
+            """Close a progress window (safe to call twice)."""
+            try:
+                if w is not None and w.winfo_exists():
+                    w.grab_release()
+                    w.destroy()
+            except tk.TclError:
+                pass
+
         def save_pdf(self):
             s = self._ready()
             if not s:
                 return
-            path = filedialog.asksaveasfilename(parent=self, defaultextension=".pdf",
+            path = filedialog.asksaveasfilename(parent=self, initialdir=self._dir(), defaultextension=".pdf",
                                                 filetypes=[("PDF", "*.pdf")], initialfile="roll layout.pdf")
             if not path:
                 return
@@ -3781,11 +3886,11 @@ def run_gui(initial_files=()):
                 self.set_status(f"✔ Saved {os.path.basename(path)}", "ok")
             except Exception as e:
                 log_error(traceback.format_exc())
+                self._end_progress(w)
                 messagebox.showerror("RollPrint", f"Couldn't save the PDF.\n\n{e}")
             finally:
                 self._busy = False
-                w.grab_release()
-                w.destroy()
+                self._end_progress(w)
 
         def do_print(self):
             s = self._ready()
@@ -3827,13 +3932,13 @@ def run_gui(initial_files=()):
                 self.set_status("\u2714 Sent to the printer.", "ok")
             except Exception as e:
                 log_error(traceback.format_exc())
+                self._end_progress(w)
                 self.set_status("Printing didn't work - see the message.", "err")
                 messagebox.showerror("RollPrint", f"Printing didn't work.\n\n{e}\n\n"
                                                   "Tip: use Save PDF and print that file instead.")
             finally:
                 self._busy = False
-                w.grab_release()
-                w.destroy()
+                self._end_progress(w)
 
     App().mainloop()
 
