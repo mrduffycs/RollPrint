@@ -33,7 +33,7 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -88,6 +88,7 @@ class Item:
     banner_w_mm: float = 2000.0   # finished width when printed as a banner
     include: bool = True     # False = left out of this print
     issues: str = ""         # problems found when the file was checked (shown as warnings)
+    local: str = ""          # copy on this computer (files on USB sticks are read once, then from here)
 
     @property
     def name(self):
@@ -95,8 +96,12 @@ class Item:
         return f"{base} p{self.page + 1}" if self.kind == "pdf" else base
 
     @property
+    def read_path(self):
+        return self.local if self.local and os.path.isfile(self.local) else self.path
+
+    @property
     def render_path(self):
-        return self.src or self.path
+        return self.src or self.read_path
 
     @property
     def has_text(self):
@@ -374,6 +379,94 @@ def _cache_dir():
     return d
 
 
+def clean_cache(days=14):
+    """Remove old copies from RollPrint's cache folder (never raises)."""
+    try:
+        d = _cache_dir()
+        cutoff = time.time() - days * 86400
+        for fn in os.listdir(d):
+            fp = os.path.join(d, fn)
+            try:
+                if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
+                    os.remove(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def local_copy(path, progress=None):
+    """Copy a file into RollPrint's cache on this computer and return the copy's path.
+    Reading straight from USB sticks and network drives is slow (and fails if the stick is
+    pulled out), so the file is read from there once and everything else uses the copy."""
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        raise ValueError(f"Couldn't open the file ({e.strerror or e}).") from None
+    ext = os.path.splitext(path)[1].lower()
+    key = hashlib.sha1(f"copy|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()[:20]
+    out = os.path.join(_cache_dir(), key + ext)
+    try:
+        if os.path.isfile(out) and os.path.getsize(out) == st.st_size:
+            os.utime(out, None)          # keep it from being tidied away while in use
+            return out
+    except OSError:
+        pass
+    tmp = out + ".part"
+    done = 0
+    try:
+        src = open(path, "rb")
+    except OSError as e:
+        raise ValueError(f"Couldn't read the file ({e.strerror or e}).") from None
+    try:
+        try:
+            dst = open(tmp, "wb")
+        except OSError:
+            return path                  # can't write a copy (e.g. disk full): read the original instead
+        with dst:
+            while True:
+                try:
+                    chunk = src.read(4 * 1024 * 1024)
+                except OSError as e:
+                    raise ValueError("Couldn't finish reading the file - was the USB stick removed? "
+                                     f"({e.strerror or e})") from None
+                if not chunk:
+                    break
+                try:
+                    dst.write(chunk)
+                except OSError:
+                    dst.close()
+                    _remove_quietly(tmp)
+                    return path
+                done += len(chunk)
+                if progress and st.st_size:
+                    progress(done / st.st_size)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+    finally:
+        src.close()
+    try:
+        os.replace(tmp, out)
+    except OSError:
+        _remove_quietly(tmp)
+        return path
+    return out
+
+
+def _remove_quietly(fp):
+    try:
+        os.remove(fp)
+    except OSError:
+        pass
+
+
+def _skip_file(path):
+    """Hidden and system files: Mac '._' files on USB sticks, Thumbs.db and the like."""
+    name = os.path.basename(path)
+    return name.startswith(".") or name.lower() in ("thumbs.db", "desktop.ini")
+
+
 def _upright_copy(path, im):
     """Phone photos are often stored sideways with an EXIF 'rotate me' flag.
     Save an upright copy so the preview and the print agree."""
@@ -390,26 +483,30 @@ def _upright_copy(path, im):
     return out
 
 
-def load_items(path, default_dpi=300):
+def load_items(path, default_dpi=300, progress=None):
     """Return the printable items in a file (one per PDF page)."""
     ext = os.path.splitext(path)[1].lower()
     items = []
+    if ext not in SUPPORTED_EXT:
+        raise ValueError(f"RollPrint can't print {ext or 'this kind of'} files.")
+    local = local_copy(path, progress)
     if ext == ".pdf":
-        with fitz.open(path) as doc:
+        with fitz.open(local) as doc:
             if doc.needs_pass:
                 raise ValueError("This PDF is password-protected.")
             for i, pg in enumerate(doc):
                 r = pg.rect
                 if r.width > 1 and r.height > 1:
-                    items.append(Item(path, i, "pdf", r.width / 72 * MM_PER_IN, r.height / 72 * MM_PER_IN))
+                    items.append(Item(path, i, "pdf", r.width / 72 * MM_PER_IN, r.height / 72 * MM_PER_IN,
+                                      local=local if local != path else ""))
         if not items:
             raise ValueError("This PDF has no pages to print.")
-        problems = check_pdf(path)
+        problems = check_pdf(local)
         for it in items:
             it.issues = problems
     elif ext in IMAGE_EXT:
         try:
-            return _load_picture(path, default_dpi)
+            return _load_picture(path, local, default_dpi)
         except ValueError:
             raise
         except (OSError, SyntaxError, Image.DecompressionBombError) as e:
@@ -420,11 +517,11 @@ def load_items(path, default_dpi=300):
     return items
 
 
-def _load_picture(path, default_dpi):
+def _load_picture(path, local, default_dpi):
     ext = os.path.splitext(path)[1].lower()
     items = []
     if True:
-        with Image.open(path) as im:
+        with Image.open(local) as im:
             dpi = im.info.get("dpi") or (default_dpi, default_dpi)
             try:
                 dx, dy = float(dpi[0]), float(dpi[1])
@@ -439,19 +536,20 @@ def _load_picture(path, default_dpi):
             except Exception:
                 orientation = 1
             if orientation in (2, 3, 4, 5, 6, 7, 8):
-                src = _upright_copy(path, im)
+                src = _upright_copy(local, im)
                 if orientation in (5, 6, 7, 8):
                     w, h, dx, dy = h, w, dy, dx
             if ext in (".gif", ".webp", ".bmp") and not src:
                 # PDF engines handle these poorly - convert once to PNG
-                key = hashlib.sha1(f"{path}|{os.path.getmtime(path)}".encode()).hexdigest()[:16]
+                key = hashlib.sha1(f"{local}|{os.path.getmtime(local)}".encode()).hexdigest()[:16]
                 src = os.path.join(_cache_dir(), key + ".png")
                 if not os.path.isfile(src):
                     im.convert("RGBA").save(src, dpi=(dx, dy))
             if w < 2 or h < 2:
                 raise ValueError("This picture is empty.")
             items.append(Item(path, 0, "image", w / dx * MM_PER_IN, h / dy * MM_PER_IN, src=src,
-                              px_w=w, px_h=h, issues=check_picture(path)))
+                              px_w=w, px_h=h, issues=check_picture(local),
+                              local=local if local != path else ""))
     return items
 
 
@@ -524,11 +622,12 @@ def expand_paths(paths):
     out = []
     for p in paths:
         if os.path.isdir(p):
-            for root, _dirs, files in os.walk(p):
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if not d.startswith((".", "$")))
                 for fn in sorted(files):
-                    if os.path.splitext(fn)[1].lower() in SUPPORTED_EXT:
+                    if os.path.splitext(fn)[1].lower() in SUPPORTED_EXT and not _skip_file(fn):
                         out.append(os.path.join(root, fn))
-        elif os.path.isfile(p):
+        elif os.path.isfile(p) and not _skip_file(p):
             out.append(p)
     return out
 
@@ -755,9 +854,9 @@ def cut_marks(p, s):
 # --------------------------------------------------------------------------
 def _draw_content(page, r, it, rot, sources, image_xrefs):
     if it.kind == "pdf":
-        src = sources.get(it.path)
+        src = sources.get(it.read_path)
         if src is None:
-            src = sources[it.path] = fitz.open(it.path)
+            src = sources[it.read_path] = fitz.open(it.read_path)
         page.show_pdf_page(r, src, it.page, rotate=rot)
     else:
         # embed each picture once per document, however many copies are printed
@@ -1890,6 +1989,7 @@ def run_gui(initial_files=()):
             self.roll_left_var.trace_add("write", lambda *a: (save_state(roll_left_m=self.roll_left_var.get().strip()),
                                                               self.schedule()))
             self.after(700, self.maybe_welcome)
+            self.after(3000, clean_cache)
             self.after(4000, lambda: self.check_updates(manual=False))
 
         def _close(self):
@@ -2638,21 +2738,40 @@ def run_gui(initial_files=()):
                 save_state(last_dir=os.path.dirname(os.path.abspath(path)))
 
         def add_paths(self, paths):
-            problems = []
-            added = []
+            files = expand_paths(paths)
+            if not files:
+                return
+            problems, loaded = [], []
+            try:
+                total = sum(os.path.getsize(f) for f in files)
+            except OSError:
+                total = 0
+            # a progress window keeps RollPrint responsive while files are read (USB sticks can be slow)
+            w = step = None
+            if len(files) > 1 or total > 8_000_000:
+                w, step = self._progress("Adding files")
             self.config(cursor="watch")
             self.update_idletasks()
             try:
-                for p in expand_paths(paths):
+                n = len(files)
+                for k, p in enumerate(files):
+                    name = os.path.basename(p)
+                    prog = (lambda f, k=k, name=name: step((k + f * 0.8) / n, f"Reading {name}\u2026")) if step else None
+                    if prog:
+                        prog(0.0)
                     try:
-                        new = load_items(p)
-                        if len(new) > 4:
-                            new = self._choose_pages(p, new)
-                        added.extend(new)
+                        loaded.append((p, load_items(p, progress=prog)))
                     except Exception as e:
-                        problems.append(f"{os.path.basename(p)}: {e}")
+                        log_error(f"{p}\n{traceback.format_exc()}")
+                        problems.append(f"{name}: {e}")
             finally:
                 self.config(cursor="")
+                self._end_progress(w)
+            added = []
+            for p, new in loaded:
+                if len(new) > 4:
+                    new = self._choose_pages(p, new)
+                added.extend(new)
             self.items.extend(added)
             if added:
                 self._remember_dir(added[0].path)
@@ -3227,9 +3346,9 @@ def run_gui(initial_files=()):
             if key not in self.thumbs:
                 try:
                     if it.kind == "pdf":
-                        d = self._pdf_cache.get(it.path)
+                        d = self._pdf_cache.get(it.read_path)
                         if d is None:
-                            d = self._pdf_cache[it.path] = fitz.open(it.path)
+                            d = self._pdf_cache[it.read_path] = fitz.open(it.read_path)
                             while len(self._pdf_cache) > 4:
                                 self._pdf_cache.pop(next(iter(self._pdf_cache))).close()
                         pg = d[it.page]
