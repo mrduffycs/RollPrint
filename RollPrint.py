@@ -33,7 +33,7 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -1086,6 +1086,53 @@ def list_printers():
     return names, default
 
 
+def _blank(pix):
+    """True if a rendered strip is plain white."""
+    try:
+        return bool(pix.is_unicolor) and all(v >= 254 for v in pix.pixel(0, 0))
+    except Exception:
+        return False
+
+
+JOB_STATUS = [(0x2, "has an error"), (0x400, "needs attention at the printer"), (0x40, "is waiting for paper"),
+              (0x20, "can't reach the printer (offline)"), (0x1, "is paused"), (0x200, "is blocked"),
+              (0x4, "is being cancelled"), (0x10, "is printing"), (0x8, "is being prepared (spooling)"),
+              (0x80, "has printed"), (0x1000, "has finished")]
+PRINTER_STATUS = [(0x2, "has an error"), (0x8, "has a paper jam"), (0x10, "is out of paper"),
+                  (0x40, "has a paper problem"), (0x20, "wants paper loading by hand"), (0x80, "is offline"),
+                  (0x1, "is paused"), (0x100000, "needs attention"), (0x40000, "is out of memory"),
+                  (0x80000, "has its door open"), (0x1000, "is not available")]
+PROBLEM_JOB = 0x2 | 0x400 | 0x40 | 0x20 | 0x1 | 0x200
+PROBLEM_PRINTER = 0x2 | 0x8 | 0x10 | 0x40 | 0x20 | 0x80 | 0x1 | 0x100000 | 0x40000 | 0x80000 | 0x1000
+
+
+def queue_report(printer, job_id):
+    """What Windows' print queue says about our job and the printer.
+    Returns (in_queue, problem, text)."""
+    import win32print
+    h = win32print.OpenPrinter(printer)
+    try:
+        pstat = win32print.GetPrinter(h, 2).get("Status", 0) or 0
+        jobs = win32print.EnumJobs(h, 0, 200, 1)
+    finally:
+        win32print.ClosePrinter(h)
+    job = next((j for j in jobs if j.get("JobId") == job_id), None)
+    pwords = [w for bit, w in PRINTER_STATUS if pstat & bit]
+    if job is None:
+        if pstat & PROBLEM_PRINTER:
+            return False, True, "The printer " + " and ".join(pwords[:2]) + "."
+        return False, False, "Windows has passed the job to the printer."
+    jstat = job.get("Status", 0) or 0
+    jwords = [w for bit, w in JOB_STATUS if jstat & bit]
+    ahead = sum(1 for j in jobs if j.get("Position", 0) < job.get("Position", 0))
+    text = "The job " + (" and ".join(jwords[:2]) if jwords else "is waiting in the queue") + "."
+    if ahead:
+        text += f" {ahead} other job{'s are' if ahead != 1 else ' is'} ahead of it."
+    if pwords:
+        text += " The printer " + " and ".join(pwords[:2]) + "."
+    return True, bool(jstat & PROBLEM_JOB or pstat & PROBLEM_PRINTER), text
+
+
 def print_windows(doc, printer, s, length_mm, progress=None):
     """Send every page of doc to a Windows printer at the exact paper size."""
     import win32con
@@ -1144,7 +1191,7 @@ def print_windows(doc, printer, s, length_mm, progress=None):
         band = max(5.0, min(100.0, 12e6 / max(1.0, page_w * px_mm * px_mm)))
         total = len(doc) * page_h
         done = 0.0
-        win32print.StartDoc(hdc, (f"{APP_NAME} job", None, None, 0))
+        job_id = win32print.StartDoc(hdc, (f"{APP_NAME} job", None, None, 0))
         started = True
         for page in doc:
             dl = page.get_displaylist()          # parse the page once, render many bands
@@ -1154,6 +1201,12 @@ def print_windows(doc, printer, s, length_mm, progress=None):
                 y1 = min(page_h, y + band)
                 clip = fitz.Rect(0, mm2pt(y), page.rect.width, mm2pt(y1))
                 pix = dl.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False, colorspace=cs)
+                if _blank(pix):              # nothing but white paper here: send nothing (much smaller job)
+                    done += y1 - y
+                    y = y1
+                    if progress:
+                        progress(done / total)
+                    continue
                 img = Image.frombytes("L" if cs is fitz.csGRAY else "RGB", (pix.width, pix.height), pix.samples)
                 if s.color_mode == "bw":
                     img = img.point(lambda v: 255 if v > 160 else 0)
@@ -1169,6 +1222,7 @@ def print_windows(doc, printer, s, length_mm, progress=None):
             win32print.EndPage(hdc)
         win32print.EndDoc(hdc)
         started = False
+        return job_id
     finally:
         if started:
             try:
@@ -2485,6 +2539,7 @@ def run_gui(initial_files=()):
             fm.add_command(label="Save as PDF\u2026", accelerator="Ctrl+E", command=self.save_pdf)
             fm.add_command(label="Print\u2026", accelerator="Ctrl+P", command=self.do_print)
             fm.add_command(label="Print test strip\u2026", command=self.test_strip)
+            fm.add_command(label="Print through PDF app\u2026", command=self.print_via_pdf_app)
             fm.add_command(label="Print history\u2026", command=self.open_history)
             fm.add_separator()
             fm.add_command(label="Exit", command=self._close)
@@ -4041,23 +4096,85 @@ def run_gui(initial_files=()):
             try:
                 doc = build_pdf(self.placements, self.length, s,
                                 progress=lambda f: step(f * 0.3, "Laying out…"))
-                print_windows(doc, printer, s, self.length,
-                              lambda f: step(0.3 + f * 0.7, "Sending to the printer…"))
+                job_id = print_windows(doc, printer, s, self.length,
+                                       lambda f: step(0.3 + f * 0.7, "Sending to the printer…"))
                 doc.close()
                 if not s.sheet:
                     self._use_paper(self.length)
                 log_print(os.path.splitext(os.path.basename(self.job_path))[0] if self.job_path else "",
                           self.placements, s, self.length)
-                self.set_status("\u2714 Sent to the printer.", "ok")
+                self.set_status("\u2714 Sent to Windows. Watching the print queue\u2026", "ok")
+                self.after(1500, lambda: self._watch_job(printer, job_id, 0))
             except Exception as e:
                 log_error(traceback.format_exc())
                 self._end_progress(w)
                 self.set_status("Printing didn't work - see the message.", "err")
-                messagebox.showerror("RollPrint", f"Printing didn't work.\n\n{e}\n\n"
-                                                  "Tip: use Save PDF and print that file instead.")
+                if messagebox.askyesno("RollPrint", f"Printing didn't work.\n\n{e}\n\n"
+                                                    "Try printing through your PDF app instead?"):
+                    self.print_via_pdf_app()
             finally:
                 self._busy = False
                 self._end_progress(w)
+
+        def _watch_job(self, printer, job_id, n):
+            """Follow the job in Windows' print queue for a while and say what's happening."""
+            if not job_id:
+                return
+            try:
+                in_queue, problem, text = queue_report(printer, job_id)
+            except Exception:
+                log_error(traceback.format_exc())
+                return
+            if problem:
+                self.set_status("\u26a0 " + text, "warn")
+                if not getattr(self, "_told_problem", None) == job_id:
+                    self._told_problem = job_id
+                    messagebox.showwarning(
+                        "Printer needs attention", text + "\n\nCheck the printer's screen - it may be asking you to "
+                        "load or confirm the paper. You can also open the print queue from Windows Settings > "
+                        "Printers & scanners.")
+            elif in_queue:
+                self.set_status(text + (" Big posters can take a few minutes." if n >= 5 else ""))
+            else:
+                self.set_status("\u2714 " + text + " If nothing prints, check the printer's screen.", "ok")
+                return
+            if n < 90:                                  # keep watching for about 3 minutes
+                self.after(2000, lambda: self._watch_job(printer, job_id, n + 1))
+            elif in_queue:
+                self.set_status("\u26a0 The job is still waiting in the Windows print queue. Check the printer's "
+                                "screen, or try File > Print through PDF app.", "warn")
+
+        def print_via_pdf_app(self):
+            """Backup route: hand a PDF to the computer's PDF app to print."""
+            s = self._ready()
+            if not s:
+                return
+            self._busy = True
+            w, step = self._progress("Preparing PDF")
+            try:
+                doc = build_pdf(self.placements, self.length, s, progress=lambda f: step(f, "Laying out\u2026"))
+                path = os.path.join(_cache_dir(), f"RollPrint job {time.strftime('%Y-%m-%d %H-%M-%S')}.pdf")
+                doc.save(path, garbage=3, deflate=True)
+                doc.close()
+            except Exception as e:
+                log_error(traceback.format_exc())
+                self._end_progress(w)
+                messagebox.showerror("RollPrint", f"Couldn't prepare the PDF.\n\n{e}")
+                return
+            finally:
+                self._busy = False
+                self._end_progress(w)
+            if sys.platform == "win32":
+                try:
+                    os.startfile(path)              # opens in the PDF app; print from there (Ctrl+P)
+                except OSError as e:
+                    messagebox.showerror("RollPrint", f"No app is set up to open PDFs.\n\n{e}")
+                    return
+                messagebox.showinfo("RollPrint", "The job has opened in your PDF app. Press Ctrl+P there, choose the "
+                                                 "DesignJet and set the paper size to match "
+                                                 f"({s.paper_width:g} mm wide).")
+            else:
+                webbrowser.open(path)
 
     App().mainloop()
 
