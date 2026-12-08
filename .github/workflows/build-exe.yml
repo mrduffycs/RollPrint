@@ -1,0 +1,49 @@
+# Builds RollPrint.exe on GitHub's Windows machines.
+# - Every push: the exe appears under Actions -> latest run -> Artifacts.
+# - A version tag or release (e.g. v1.0.2): the exe is attached to that release,
+#   which is what RollPrint's "Check for updates" looks for.
+name: Build RollPrint.exe
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    concurrency:
+      group: build-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          APP=$(python -c "import re;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('RollPrint.py', encoding='utf-8').read()).group(1))")
+          TAG="${GITHUB_REF_NAME#v}"
+          if [ "$APP" != "$TAG" ]; then echo "Tag v$TAG doesn't match APP_VERSION $APP in RollPrint.py"; exit 1; fi
+      - run: python -m pip install pymupdf pillow pywin32 sv-ttk tkinterdnd2 pyinstaller
+      - run: >
+          python -m PyInstaller --noconfirm --onefile --windowed --name RollPrint
+          --icon RollPrint.ico --version-file version_info.txt --add-data "RollPrint.png;."
+          --collect-all tkinterdnd2 --collect-all sv_ttk
+          --hidden-import win32print --hidden-import win32gui RollPrint.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RollPrint-exe
+          path: dist/RollPrint.exe
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RollPrint.exe
+          generate_release_notes: true
+          overwrite_files: true
