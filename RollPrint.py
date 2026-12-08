@@ -31,9 +31,9 @@ from PIL import Image, ImageOps
 
 MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
-SUPPORTED_EXT = IMAGE_EXT | {".pdf"}
+SUPPORTED_EXT = IMAGE_EXT | {".pdf", ".svg"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -93,7 +93,7 @@ class Item:
     @property
     def name(self):
         base = os.path.basename(self.path)
-        return f"{base} p{self.page + 1}" if self.kind == "pdf" else base
+        return f"{base} p{self.page + 1}" if self.kind == "pdf" and not base.lower().endswith(".svg") else base
 
     @property
     def read_path(self):
@@ -483,6 +483,31 @@ def _upright_copy(path, im):
     return out
 
 
+def svg_to_pdf(path, local):
+    """Turn an SVG drawing into a one-page PDF (it stays sharp at any size).
+    Reads the original first, so pictures it links to next to it are still found."""
+    key = hashlib.sha1(f"svg|{local}|{os.path.getmtime(local)}".encode()).hexdigest()[:20]
+    out = os.path.join(_cache_dir(), key + ".pdf")
+    if os.path.isfile(out):
+        return out
+    last = None
+    for src in (path, local):
+        try:
+            with fitz.open(src) as sd:
+                if len(sd) == 0 or sd[0].rect.width < 2 or sd[0].rect.height < 2 or \
+                        not sd[0].get_drawings() and not sd[0].get_text().strip() and not sd[0].get_images():
+                    raise ValueError("This SVG has no size or is empty.")
+                pdf = sd.convert_to_pdf()
+            with fitz.open("pdf", pdf) as d:
+                d.save(out, garbage=3, deflate=True)
+            return out
+        except ValueError:
+            raise
+        except Exception as e:
+            last = e
+    raise ValueError(f"Couldn't read this SVG ({last}).")
+
+
 def load_items(path, default_dpi=300, progress=None):
     """Return the printable items in a file (one per PDF page)."""
     ext = os.path.splitext(path)[1].lower()
@@ -490,6 +515,9 @@ def load_items(path, default_dpi=300, progress=None):
     if ext not in SUPPORTED_EXT:
         raise ValueError(f"RollPrint can't print {ext or 'this kind of'} files.")
     local = local_copy(path, progress)
+    if ext == ".svg":
+        local = svg_to_pdf(path, local)
+        ext = ".pdf"
     if ext == ".pdf":
         with fitz.open(local) as doc:
             if doc.needs_pass:
@@ -1963,7 +1991,7 @@ def run_gui(initial_files=()):
             if self.big:
                 dnd = "Drag PDFs or pictures here" if TkinterDnD else "Click to choose files"
                 self.create_text(w / 2, h / 2 - U(10), text=dnd, fill=P["accent"], font=(fam, 11, "bold"))
-                self.create_text(w / 2, h / 2 + U(14), text="or click to choose  ·  PDF, JPG, PNG, TIFF",
+                self.create_text(w / 2, h / 2 + U(14), text="or click to choose  ·  PDF, SVG, JPG, PNG, TIFF",
                                  fill=P["muted"], font=(fam, 9))
             else:
                 self.create_text(w / 2, h / 2 - U(8), text="＋", fill=P["accent"], font=(fam, 18, "bold"))
@@ -2777,7 +2805,7 @@ def run_gui(initial_files=()):
         def add_files(self):
             paths = filedialog.askopenfilenames(
                 parent=self, initialdir=self._dir(), title="Choose files to print",
-                filetypes=[("PDFs and pictures", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.gif *.webp"),
+                filetypes=[("PDFs and pictures", "*.pdf *.svg *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.gif *.webp"),
                            ("All files", "*.*")])
             if paths:
                 self.add_paths(paths)
