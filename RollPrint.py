@@ -33,7 +33,7 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf", ".svg"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -1428,6 +1428,17 @@ def download_update(rel, progress=None):
     return dest
 
 
+def fresh_env():
+    """Settings for starting a new copy of RollPrint.exe. Without this the new copy reuses the
+    old copy's temporary folder, which is deleted as the old copy closes ("Failed to load Python DLL")."""
+    env = dict(os.environ)
+    for k in list(env):
+        if k.startswith("_PYI_") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY", "TKPATH"):
+            env.pop(k, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def start_swap(new_exe, exe):
     """Replace exe with new_exe once RollPrint has closed, then start it again."""
     bat = os.path.join(os.path.dirname(new_exe), "finish-update.bat")
@@ -1439,7 +1450,7 @@ def start_swap(new_exe, exe):
                 "  ping -n 2 127.0.0.1 >nul\r\n)\r\n"
                 "echo RollPrint could not be updated - the old version is still in place.\r\npause\r\nexit /b 1\r\n"
                 ':done\r\nstart "" "%EXE%"\r\n')
-    subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000 | 0x00000200, close_fds=True)
+    subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000 | 0x00000200, close_fds=True, env=fresh_env())
 
 
 # --------------------------------------------------------------------------
@@ -3872,7 +3883,7 @@ def run_gui(initial_files=()):
                 return
             args = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
             try:
-                subprocess.Popen(args, close_fds=True)
+                subprocess.Popen(args, close_fds=True, env=fresh_env())
             except OSError as e:
                 messagebox.showerror("RollPrint", f"Couldn't restart - please open RollPrint again.\n\n{e}")
                 return
