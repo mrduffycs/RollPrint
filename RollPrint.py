@@ -33,7 +33,7 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf", ".svg"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -1107,11 +1107,39 @@ def list_printers():
         default = win32print.GetDefaultPrinter()
     except Exception:
         default = None
-    for n in names:
-        if "designjet" in n.lower():
-            default = n
-            break
+    jets = [n for n in names if "designjet" in n.lower()]
+    ready = [n for n in jets if not printer_problem(n)]
+    last = load_state().get("printer")
+    if last in names:
+        default = last
+    elif ready or jets:
+        default = (ready or jets)[0]
     return names, default
+
+
+def printer_problem(name):
+    """Plain-English reason Windows thinks a printer can't print, or "" if it looks fine."""
+    if sys.platform != "win32" or not name:
+        return ""
+    try:
+        import win32print
+        h = win32print.OpenPrinter(name)
+        try:
+            info = win32print.GetPrinter(h, 2)
+        finally:
+            win32print.ClosePrinter(h)
+    except Exception:
+        return "Windows can't open this printer"
+    status, attrs = info.get("Status", 0) or 0, info.get("Attributes", 0) or 0
+    if attrs & 0x400 or status & 0x80:
+        return "Windows says this printer is offline"
+    if status & 0x1000:
+        return "Windows says this printer isn't available"
+    if status & 0x2:
+        return "Windows says this printer has an error"
+    if status & 0x1:
+        return "This printer is paused in Windows"
+    return ""
 
 
 def _blank(pix):
@@ -2398,9 +2426,11 @@ def run_gui(initial_files=()):
             self.printer_var = tk.StringVar()
             self.printer_box = ttk.Combobox(pf, textvariable=self.printer_var, state="readonly")
             self.printer_box.pack(side="left", fill="x", expand=True, padx=8)
-            self.tip(self.printer_box, "Your roll printer (e.g. the DesignJet)")
+            self.tip(self.printer_box, "Your roll printer (e.g. the DesignJet). RollPrint remembers the one you pick.")
+            self.printer_box.bind("<<ComboboxSelected>>", lambda e: self.printer_chosen())
             ttk.Button(pf, text="↻", width=3, command=self.refresh_printers).pack(side="left")
             self.pf = pf
+            self.printer_note = ttk.Label(body, foreground="#b45309", wraplength=380, justify="left")
             for label, var, opts, tiptext in (
                     ("Colour", "color_mode", [("color", "Colour"), ("gray", "Greyscale"), ("bw", "Black & white")],
                      "Greyscale and black & white save colour ink - good for drafts and text-only notices"),
@@ -2739,6 +2769,7 @@ def run_gui(initial_files=()):
             self.printer_box.configure(values=names)
             if self.printer_var.get() not in names:
                 self.printer_var.set(default or (names[0] if names else ""))
+            self.check_printer()
             missing = sys.platform == "win32" and not any("designjet" in n.lower() for n in names)
             if missing:
                 self.driver_box.pack(fill="x", before=self.pf)
@@ -2746,6 +2777,24 @@ def run_gui(initial_files=()):
                 self.driver_box.pack_forget()
             if sys.platform != "win32":
                 self.print_btn.state(["disabled"])
+
+        def printer_chosen(self):
+            save_state(printer=self.printer_var.get())
+            self.check_printer()
+
+        def check_printer(self):
+            name = self.printer_var.get()
+            problem = printer_problem(name)
+            names = self.tk.splitlist(self.printer_box.cget("values") or ())
+            others = [n for n in names if n != name and "designjet" in n.lower() and not printer_problem(n)]
+            if problem:
+                text = "\u26a0 " + problem + "."
+                if others:
+                    text += f" Try \u201c{others[0]}\u201d instead."
+                self.printer_note.configure(text=text)
+                self.printer_note.pack(fill="x", pady=(4, 0), after=self.pf)
+            else:
+                self.printer_note.pack_forget()
 
         # ---------------- settings ----------------
         def read_settings(self):
