@@ -33,7 +33,7 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf", ".svg"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -75,7 +75,7 @@ class Item:
     w_mm: float
     h_mm: float
     copies: int = 1
-    size: str = "original"   # "original", "fill" (roll width) or "A0".."A4"
+    size: str = "original"   # "original", "fill" (roll width), "A0".."A4", "custom" or "banner"
     orient: str = "auto"     # "auto", "portrait" or "landscape"
     title: str = ""          # text printed on the poster
     subtitle: str = ""
@@ -86,6 +86,8 @@ class Item:
     px_w: int = 0            # picture size in pixels (0 for PDFs), for the blurriness check
     px_h: int = 0
     banner_w_mm: float = 2000.0   # finished width when printed as a banner
+    custom_w_mm: float = 500.0    # size when "custom" is chosen
+    custom_h_mm: float = 700.0
     include: bool = True     # False = left out of this print
     issues: str = ""         # problems found when the file was checked (shown as warnings)
     local: str = ""          # copy on this computer (files on USB sticks are read once, then from here)
@@ -118,7 +120,7 @@ class Settings:
     nest: bool = True                 # several files across the roll
     auto_rotate: bool = True
     fit_to_roll: bool = True          # shrink anything wider than the roll
-    crop_marks: bool = True
+    crop_marks: bool = False
     mark_len_mm: float = 6.0
     mark_offset_mm: float = 2.0
     print_dpi: int = 300
@@ -134,6 +136,7 @@ class Settings:
     paper: str = "roll"               # "roll" or "sheet"
     sheet_size: str = "A3"            # for sheet paper: A4, A3 or A2
     sheet_landscape: bool = False
+    cut_each: bool = True             # roll: the printer cuts between files
 
     def clean(self):
         """Clamp values a user could type into something usable."""
@@ -196,7 +199,7 @@ class Placement:
 ISO = {"A0": (841, 1189), "A1": (594, 841), "A2": (420, 594), "A3": (297, 420), "A4": (210, 297)}
 SIZE_CHOICES = [("original", "Original size"), ("fill", "Fill roll width")] + \
     [(k, f"{k} poster ({a} \u00d7 {b} mm)") for k, (a, b) in ISO.items()] + \
-    [("banner", "Banner (can be wider than the roll)")]
+    [("custom", "Custom size"), ("banner", "Banner (can be wider than the roll)")]
 COLORS = {"Black": (0, 0, 0), "White": (1, 1, 1), "Dark blue": (0.05, 0.2, 0.5),
           "Red": (0.75, 0.1, 0.1), "Dark green": (0.05, 0.4, 0.2)}
 CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"]
@@ -672,6 +675,10 @@ def item_box(it, s, room):
         w, h = (b, a) if wide else (a, b)
     elif it.size == "fill":
         w, h = room, ih * room / iw
+    elif it.size == "custom":
+        w, h = min(max(20.0, it.custom_w_mm), 50000.0), min(max(20.0, it.custom_h_mm), 50000.0)
+        if (it.orient == "portrait" and w > h) or (it.orient == "landscape" and h > w):
+            w, h = h, w
     elif it.size == "banner":
         w = min(max(50.0, it.banner_w_mm), 50000.0)
         h = ih * w / iw
@@ -686,6 +693,9 @@ def describe(it, s=None, short=False):
         txt = it.size + ("" if short else shape)
     elif it.size == "fill":
         txt = "Roll width" if short else "roll width" + shape
+    elif it.size == "custom":
+        w, h = item_box(it, s or Settings(), 0)[:2]
+        txt = f"{w:.0f}\u00d7{h:.0f}" if short else f"custom {w:.0f} \u00d7 {h:.0f} mm"
     elif it.size == "banner":
         txt = "Banner" if short else f"banner {it.banner_w_mm:.0f} mm wide" + shape
     else:
@@ -723,7 +733,13 @@ def _pack(pieces, s):
     W = s.paper_width
     usable = W - 2 * s.edge_mm
     sheet_h = s.sheet_dims()[1] if s.sheet else None
-    if s.nest:
+    cutting = s.cut_each and not s.sheet
+    if cutting:                                        # keep each file together, in the order added
+        order = {}
+        for p in pieces:
+            order.setdefault(id(p[0]), len(order))
+        pieces = sorted(pieces, key=lambda p: (order[id(p[0])], -p[2]))
+    elif s.nest:
         pieces = sorted(pieces, key=lambda p: p[2], reverse=True)
     out, row = [], []
     x, y, shelf_h, page = s.edge_mm, s.edge_mm, 0.0, 0
@@ -741,9 +757,10 @@ def _pack(pieces, s):
 
     for it, w, h, rot, sc, crot, extra in pieces:
         fw, fh = w + 2 * pad, h + 2 * pad
-        if x > s.edge_mm and (not s.nest or x + fw > s.edge_mm + usable + 1e-6):
+        new_file = cutting and row and row[-1].item is not it
+        if x > s.edge_mm and (new_file or not s.nest or x + fw > s.edge_mm + usable + 1e-6):
             flush()
-            y += shelf_h + s.gap_mm
+            y += shelf_h + (2 * s.edge_mm if new_file else s.gap_mm)   # a cut goes in the middle
             x, shelf_h = s.edge_mm, 0.0
         if sheet_h is not None and y + fh > sheet_h - s.edge_mm + 1e-6 and (y > s.edge_mm or x > s.edge_mm):
             flush()                                    # doesn't fit on this sheet: start the next one
@@ -758,6 +775,57 @@ def _pack(pieces, s):
     if sheet_h is not None:
         return out, sheet_h
     return out, y + shelf_h + s.edge_mm
+
+
+def cut_pieces(placements, length, s):
+    """Split a roll layout into pieces the printer cuts apart: [(placements, piece length)].
+    Without cutting it's the whole layout as one piece."""
+    if s.sheet or not s.cut_each or not placements:
+        return [(placements, length)]
+    pad = _pad(s)
+    groups = []
+    for p in sorted(placements, key=lambda q: q.y):
+        if not groups or groups[-1][0] is not p.item:
+            groups.append([p.item, []])
+        groups[-1][1].append(p)
+    cuts = [0.0]
+    for (_, a), (_, b) in zip(groups, groups[1:]):
+        bottom = max(q.y + q.h + pad for q in a)
+        top = min(q.y - pad for q in b)
+        cuts.append((bottom + top) / 2)
+    cuts.append(length)
+    out = []
+    for k, (_, pls) in enumerate(groups):
+        y0, y1 = cuts[k], cuts[k + 1]
+        out.append(([replace(q, y=q.y - y0) for q in pls], y1 - y0))
+    return out
+
+
+def cut_lines(placements, length, s):
+    """Where the printer will cut the roll (mm from the top), for the preview."""
+    pieces = cut_pieces(placements, length, s)
+    ys, y = [], 0.0
+    for _, h in pieces[:-1]:
+        y += h
+        ys.append(y)
+    return ys
+
+
+def build_job_pdf(placements, length, s, progress=None):
+    """The whole job as a PDF: one page per piece the printer cuts (or per sheet)."""
+    pieces = cut_pieces(placements, length, s)
+    if len(pieces) == 1:
+        return build_pdf(placements, length, s, progress)
+    out = fitz.open()
+    try:
+        for k, (pls, h) in enumerate(pieces):
+            d = build_pdf(pls, h, s, (lambda f, k=k: progress((k + f) / len(pieces))) if progress else None)
+            out.insert_pdf(d)
+            d.close()
+    except Exception:
+        out.close()
+        raise
+    return out
 
 
 def page_count(placements):
@@ -1032,7 +1100,7 @@ def test_strip_doc(s):
 # Jobs (save and reopen a whole layout)
 # --------------------------------------------------------------------------
 _JOB_FIELDS = ("copies", "size", "orient", "title", "subtitle", "text_pos", "text_color", "text_band",
-               "banner_w_mm", "include")
+               "banner_w_mm", "custom_w_mm", "custom_h_mm", "include")
 
 
 def save_job(path, items, s):
@@ -1166,6 +1234,10 @@ def queue_report(printer, job_id):
     """What Windows' print queue says about our job and the printer.
     Returns (in_queue, problem, text)."""
     import win32print
+    try:
+        import win32timezone  # noqa: F401  (pywin32 needs it to read job times; named so the .exe includes it)
+    except ImportError:
+        pass
     h = win32print.OpenPrinter(printer)
     try:
         pstat = win32print.GetPrinter(h, 2).get("Status", 0) or 0
@@ -1334,9 +1406,10 @@ def presets_path():
 
 
 DEFAULT_PRESETS = {
-    "24 in roll - cut marks": asdict(Settings()),
-    "36 in roll - cut marks": asdict(Settings(roll_width_mm=914.4)),
-    "24 in roll - no marks, tight": asdict(Settings(crop_marks=False, gap_mm=3.0)),
+    "24 in roll": asdict(Settings()),
+    "36 in roll": asdict(Settings(roll_width_mm=914.4)),
+    "24 in roll - with cut marks": asdict(Settings(crop_marks=True)),
+    "24 in roll - tight, no cutting": asdict(Settings(gap_mm=3.0, cut_each=False)),
 }
 
 
@@ -1345,7 +1418,20 @@ def load_presets():
         with open(presets_path(), encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and data:
-            return {k: v for k, v in data.items() if isinstance(v, dict)}
+            out = {k: v for k, v in data.items() if isinstance(v, dict)}
+            if not load_state().get("marks_off_108"):      # 1.0.8: cut marks now start off
+                renamed = {"24 in roll - cut marks": "24 in roll", "36 in roll - cut marks": "36 in roll",
+                           "24 in roll - no marks, tight": "24 in roll - tight"}
+                out = {renamed.get(k, k): v for k, v in out.items()}
+                for v in out.values():
+                    v["crop_marks"] = False
+                st = load_state()
+                save_state(marks_off_108=True, preset=renamed.get(st.get("preset"), st.get("preset")))
+                try:
+                    save_presets(out)
+                except OSError:
+                    pass
+            return out
     except (OSError, ValueError):
         pass
     return dict(DEFAULT_PRESETS)
@@ -1703,7 +1789,7 @@ DARK = dict(win="#111316", card="#1c1c1c", shadow="#08090b", line="#30353d", ink
             warn_soft="#3a2c12")
 
 SIZE_SEGMENTS = [("original", "Original"), ("A4", "A4"), ("A3", "A3"), ("A2", "A2"),
-                 ("A1", "A1"), ("A0", "A0"), ("fill", "Roll"), ("banner", "Banner")]
+                 ("A1", "A1"), ("A0", "A0"), ("fill", "Roll"), ("custom", "Custom"), ("banner", "Banner")]
 SHAPE_SEGMENTS = [("auto", "Same as file"), ("portrait", "Portrait"), ("landscape", "Landscape")]
 ROLL_SEGMENTS = [("609.6", "24″ roll"), ("914.4", "36″ roll"), ("custom", "Other…")]
 _SCALE = [1.0]       # screen scaling (1.0 = 100 %, 1.5 = 150 % ...)
@@ -1946,7 +2032,7 @@ def run_gui(initial_files=()):
             sel = it in self.app.sel
             sig = (sel, self.hover, it.copies, it.size, it.orient, it.include, it.has_text, it.issues,
                    round(self.app.dpi_by_item.get(id(it)) or 0), describe(it, self.app.cur_settings, short=True),
-                   self.app.dark, it.banner_w_mm)
+                   self.app.dark, it.banner_w_mm, it.custom_w_mm, it.custom_h_mm)
             if not force and sig == getattr(self, "_sig", None):
                 return
             self._sig = sig
@@ -2321,6 +2407,19 @@ def run_gui(initial_files=()):
                       style="Hint.TLabel").pack(side="right")
             self.tip(bsp, "Finished width of the banner. The height follows the picture's shape.")
             self.banner_var.trace_add("write", lambda *a: self._banner_changed())
+            self.custom_row = ttk.Frame(body)
+            self.custom_w_var, self.custom_h_var = tk.StringVar(), tk.StringVar()
+            ttk.Label(self.custom_row, text="Width").pack(side="left")
+            csw = ttk.Spinbox(self.custom_row, textvariable=self.custom_w_var, from_=20, to=50000, increment=10, width=7)
+            csw.pack(side="left", padx=(6, 4))
+            ttk.Label(self.custom_row, text="\u00d7  Height").pack(side="left")
+            csh = ttk.Spinbox(self.custom_row, textvariable=self.custom_h_var, from_=20, to=50000, increment=10, width=7)
+            csh.pack(side="left", padx=(6, 4))
+            ttk.Label(self.custom_row, text="mm", style="Hint.TLabel").pack(side="left")
+            self.tip(csw, "Finished width of the print in mm. The picture is fitted inside without stretching.")
+            self.tip(csh, "Finished height of the print in mm. The picture is fitted inside without stretching.")
+            for v in (self.custom_w_var, self.custom_h_var):
+                v.trace_add("write", lambda *a: self._custom_changed())
             self._syncing = False
 
         def _build_paper(self, left):
@@ -2381,7 +2480,8 @@ def run_gui(initial_files=()):
             self.align_seg.pack(side="left", fill="x", expand=True, padx=(10, 0))
             self.tip(self.align_seg, "Where each row of prints sits across the paper")
             sw_style = "Switch.TCheckbutton" if self.sv else "TCheckbutton"
-            for var, title, hint in (("crop_marks", "Cut marks", "Corner marks showing where to trim"),
+            for var, title, hint in (("cut_each", "Cut between files", "The printer cuts the roll after each file"),
+                                     ("crop_marks", "Cut marks", "Corner marks showing where to trim"),
                                      ("nest", "Fit side by side", "Packs prints across the roll"),
                                      ("auto_rotate", "Turn to save paper", "Some prints may come out sideways"),
                                      ("fit_to_roll", "Shrink if too wide", "Instead of cutting prints off"),
@@ -2397,7 +2497,9 @@ def run_gui(initial_files=()):
                     self.brand_hint = h
                 cb = ttk.Checkbutton(r, variable=self.vars[var], style=sw_style)
                 cb.pack(side="right")
-                self.tip(r, {"crop_marks": "Small corner marks showing where to trim each print",
+                self.tip(r, {"cut_each": "Each file comes out as its own piece of paper. Copies of one file stay "
+                                         "together. Turn off to save paper. (Roll only; the printer's cutter must be on.)",
+                             "crop_marks": "Small corner marks showing where to trim each print",
                              "nest": "Pack prints side by side across the roll to use less paper",
                              "auto_rotate": "Turn prints when it saves paper - they're the same once cut",
                              "fit_to_roll": "Shrink anything wider than the roll instead of cutting it off",
@@ -2979,15 +3081,25 @@ def run_gui(initial_files=()):
             ids = {id(i) for i in items}
             self.items = [i for i in self.items if id(i) not in ids]
             self.sel = [i for i in self.sel if id(i) not in ids]
+            if self.anchor is not None and id(self.anchor) in ids:
+                self.anchor = None
+            if self.text_win is not None and self.text_win.winfo_exists():
+                self.text_win.destroy()
             self.refresh_files()
-            self.schedule()
+            self._relayout_now()       # never leave removed files on the preview, even briefly
+
+        def _relayout_now(self):
+            if self._pending:
+                self.after_cancel(self._pending)
+            self.relayout()
 
         def clear(self):
             if self.items and messagebox.askyesno("RollPrint", "Remove all files?", parent=self):
                 self.items.clear()
                 self.sel.clear()
+                self.anchor = None
                 self.refresh_files()
-                self.schedule()
+                self._relayout_now()
 
         def refresh_files(self):
             """Rebuild the tiles (only when files are added or removed)."""
@@ -3033,6 +3145,8 @@ def run_gui(initial_files=()):
             self.sync_controls()
 
         def select_click(self, item, ctrl=False, shift=False):
+            if item not in self.items:          # a file that was just removed
+                return
             if shift and self.anchor in self.items:
                 a, b = self.items.index(self.anchor), self.items.index(item)
                 lo, hi = min(a, b), max(a, b)
@@ -3078,10 +3192,20 @@ def run_gui(initial_files=()):
                     self.banner_row.pack(fill="x", pady=(8, 0))
                 else:
                     self.banner_row.pack_forget()
+                custom = [i for i in t if i.size == "custom"]
+                if custom:
+                    self._syncing = True
+                    self.custom_w_var.set(f"{custom[0].custom_w_mm:g}")
+                    self.custom_h_var.set(f"{custom[0].custom_h_mm:g}")
+                    self._syncing = False
+                    self.custom_row.pack(fill="x", pady=(8, 0))
+                else:
+                    self.custom_row.pack_forget()
             else:
                 self.size_seg.set(None, enabled=False)
                 self.shape_seg.set(None, enabled=False)
                 self.banner_row.pack_forget()
+                self.custom_row.pack_forget()
                 self.sel_label.configure(text="CLICK A FILE TO CHANGE ITS SIZE, SHAPE OR TEXT"
                                          if self.items else "SIZE AND SHAPE")
                 self.text_btn.state(["disabled"])
@@ -3112,6 +3236,21 @@ def run_gui(initial_files=()):
             for it in self._targets():
                 if it.size == "banner":
                     it.banner_w_mm = v
+            self.redraw_tiles()
+            self.schedule(400)
+
+        def _custom_changed(self):
+            if self._syncing:
+                return
+            try:
+                w, h = float(self.custom_w_var.get()), float(self.custom_h_var.get())
+            except ValueError:
+                return
+            if w < 20 or h < 20 or w > 50000 or h > 50000:
+                return
+            for it in self._targets():
+                if it.size == "custom":
+                    it.custom_w_mm, it.custom_h_mm = w, h
             self.redraw_tiles()
             self.schedule(400)
 
@@ -3647,6 +3786,11 @@ def run_gui(initial_files=()):
                 c.tag_bind(tag, "<Leave>", lambda ev: self._preview_hover(None))
                 c.tag_bind(tag, "<Button-1>", lambda ev, i=i: self._preview_click(i, ev))
                 c.tag_bind(tag, "<Double-Button-1>", lambda ev: self.open_text())
+            if not s.sheet:
+                for cy in cut_lines(self.placements, self.length, s):
+                    yy = oy + cy * z
+                    c.create_line(ox - U(10), yy, ox + rw + U(10), yy, dash=(6, 4), fill=P["accent"], width=1)
+                    c.create_text(ox - U(12), yy, text="\u2702", anchor="e", fill=P["accent"], font=(self.fam, 11))
             bottom = oy + (pages - 1) * step + rl
             if not s.sheet:
                 c.create_text(ox + rw / 2, bottom + 18, text=f"\u2195 {self.length:.0f} mm",
@@ -3677,6 +3821,8 @@ def run_gui(initial_files=()):
             if i is None or i >= len(self.placements) or not hasattr(self, "preview_geom"):
                 return
             p = self.placements[i]
+            if p.item not in self.items:
+                return
             ox, oy, z, _ = self.preview_geom
             label = f"{p.item.name}  \u00b7  {describe(p.item, self.cur_settings)}" + \
                 ("  \u00b7  sideways" if p.rotated else "") + \
@@ -3690,7 +3836,7 @@ def run_gui(initial_files=()):
 
         def _preview_click(self, i, e):
             self.focus_set()
-            if i < len(self.placements):
+            if i < len(self.placements) and self.placements[i].item in self.items:
                 self.select_click(self.placements[i].item, ctrl=bool(e.state & 0x4), shift=bool(e.state & 0x1))
 
         # ---------------- undo / redo ----------------
@@ -3718,8 +3864,9 @@ def run_gui(initial_files=()):
             self.sel = []
             self._last_snap = snap
             self.apply_settings(Settings(**dict(settings_t)))
+            self.anchor = None
             self.refresh_files()
-            self.schedule(10)
+            self._relayout_now()
 
         def undo(self):
             if self._pending:                       # make sure the latest change is recorded first
@@ -3750,8 +3897,9 @@ def run_gui(initial_files=()):
             self.history.clear()
             self.future.clear()
             self._last_snap = self._saved_snap = None
+            self.anchor = None
             self.refresh_files()
-            self.schedule(10)
+            self._relayout_now()
 
         def open_job(self, path=None):
             if not self._ok_to_discard():
@@ -4141,7 +4289,7 @@ def run_gui(initial_files=()):
             self._busy = True
             w, step = self._progress("Saving PDF")
             try:
-                doc = build_pdf(self.placements, self.length, s, progress=lambda f: step(f, "Laying out…"))
+                doc = build_job_pdf(self.placements, self.length, s, progress=lambda f: step(f, "Laying out…"))
                 step(0.95, "Writing the file…")
                 doc.save(path, garbage=3, deflate=True)
                 doc.close()
@@ -4182,11 +4330,18 @@ def run_gui(initial_files=()):
             self._busy = True
             w, step = self._progress("Printing")
             try:
-                doc = build_pdf(self.placements, self.length, s,
-                                progress=lambda f: step(f * 0.3, "Laying out…"))
-                job_id = print_windows(doc, printer, s, self.length,
-                                       lambda f: step(0.3 + f * 0.7, "Sending to the printer…"))
-                doc.close()
+                pieces = cut_pieces(self.placements, self.length, s)
+                n_p = len(pieces)
+                job_id = None
+                for k, (pls, h) in enumerate(pieces):
+                    label = f" ({k + 1} of {n_p})" if n_p > 1 else ""
+                    doc = build_pdf(pls, h, s, progress=lambda f, k=k: step((k + f * 0.3) / n_p, "Laying out" + label + "…"))
+                    try:
+                        job_id = print_windows(doc, printer, s, h,
+                                               lambda f, k=k: step((k + 0.3 + f * 0.7) / n_p,
+                                                                   "Sending to the printer" + label + "…"))
+                    finally:
+                        doc.close()
                 if not s.sheet:
                     self._use_paper(self.length)
                 log_print(os.path.splitext(os.path.basename(self.job_path))[0] if self.job_path else "",
@@ -4240,7 +4395,7 @@ def run_gui(initial_files=()):
             self._busy = True
             w, step = self._progress("Preparing PDF")
             try:
-                doc = build_pdf(self.placements, self.length, s, progress=lambda f: step(f, "Laying out\u2026"))
+                doc = build_job_pdf(self.placements, self.length, s, progress=lambda f: step(f, "Laying out\u2026"))
                 path = os.path.join(_cache_dir(), f"RollPrint job {time.strftime('%Y-%m-%d %H-%M-%S')}.pdf")
                 doc.save(path, garbage=3, deflate=True)
                 doc.close()

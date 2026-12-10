@@ -11,7 +11,7 @@ if errorlevel 1 (
 )
 py -m pip install --upgrade pymupdf pillow pywin32 sv-ttk tkinterdnd2 pyinstaller
 if errorlevel 1 goto failed
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name RollPrint --icon RollPrint.ico --version-file version_info.txt --add-data "RollPrint.png;." --collect-all tkinterdnd2 --collect-all sv_ttk --hidden-import win32print --hidden-import win32gui RollPrint.py
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name RollPrint --icon RollPrint.ico --version-file version_info.txt --add-data "RollPrint.png;." --collect-all tkinterdnd2 --collect-all sv_ttk --hidden-import win32print --hidden-import win32gui --hidden-import win32timezone RollPrint.py
 if errorlevel 1 goto failed
 copy /y "dist\RollPrint.exe" "RollPrint.exe" >nul
 rmdir /s /q build >nul 2>nul
