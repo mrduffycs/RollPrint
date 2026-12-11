@@ -33,7 +33,7 @@ MM_PER_IN = 25.4
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp"}
 SUPPORTED_EXT = IMAGE_EXT | {".pdf", ".svg"}
 APP_NAME = "RollPrint"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 JOB_EXT = ".rollprint"
 UPDATE_REPO = "mrduffycs/RollPrint"     # GitHub "owner/name" where new versions are published (can also be set in the app)
 Image.MAX_IMAGE_PIXELS = 400_000_000   # allow big poster scans without warnings
@@ -136,7 +136,7 @@ class Settings:
     paper: str = "roll"               # "roll" or "sheet"
     sheet_size: str = "A3"            # for sheet paper: A4, A3 or A2
     sheet_landscape: bool = False
-    cut_each: bool = True             # roll: the printer cuts between files
+    cut_each: bool = True             # roll: the printer cuts between prints (copies too)
 
     def clean(self):
         """Clamp values a user could type into something usable."""
@@ -757,7 +757,7 @@ def _pack(pieces, s):
 
     for it, w, h, rot, sc, crot, extra in pieces:
         fw, fh = w + 2 * pad, h + 2 * pad
-        new_file = cutting and row and row[-1].item is not it
+        new_file = cutting and bool(row)        # every print (and every copy) gets its own piece
         if x > s.edge_mm and (new_file or not s.nest or x + fw > s.edge_mm + usable + 1e-6):
             flush()
             y += shelf_h + (2 * s.edge_mm if new_file else s.gap_mm)   # a cut goes in the middle
@@ -785,9 +785,7 @@ def cut_pieces(placements, length, s):
     pad = _pad(s)
     groups = []
     for p in sorted(placements, key=lambda q: q.y):
-        if not groups or groups[-1][0] is not p.item:
-            groups.append([p.item, []])
-        groups[-1][1].append(p)
+        groups.append([p.item, [p]])
     cuts = [0.0]
     for (_, a), (_, b) in zip(groups, groups[1:]):
         bottom = max(q.y + q.h + pad for q in a)
@@ -2480,7 +2478,7 @@ def run_gui(initial_files=()):
             self.align_seg.pack(side="left", fill="x", expand=True, padx=(10, 0))
             self.tip(self.align_seg, "Where each row of prints sits across the paper")
             sw_style = "Switch.TCheckbutton" if self.sv else "TCheckbutton"
-            for var, title, hint in (("cut_each", "Cut between files", "The printer cuts the roll after each file"),
+            for var, title, hint in (("cut_each", "Cut between prints", "The printer cuts after each print, copies too"),
                                      ("crop_marks", "Cut marks", "Corner marks showing where to trim"),
                                      ("nest", "Fit side by side", "Packs prints across the roll"),
                                      ("auto_rotate", "Turn to save paper", "Some prints may come out sideways"),
@@ -2497,8 +2495,9 @@ def run_gui(initial_files=()):
                     self.brand_hint = h
                 cb = ttk.Checkbutton(r, variable=self.vars[var], style=sw_style)
                 cb.pack(side="right")
-                self.tip(r, {"cut_each": "Each file comes out as its own piece of paper. Copies of one file stay "
-                                         "together. Turn off to save paper. (Roll only; the printer's cutter must be on.)",
+                self.tip(r, {"cut_each": "Every print comes out as its own piece of paper, including each copy "
+                                         "and each banner strip. Turn off to fit prints side by side and save paper. "
+                                         "(Roll only; the printer's cutter must be on.)",
                              "crop_marks": "Small corner marks showing where to trim each print",
                              "nest": "Pack prints side by side across the roll to use less paper",
                              "auto_rotate": "Turn prints when it saves paper - they're the same once cut",
